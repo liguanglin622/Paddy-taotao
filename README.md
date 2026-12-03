@@ -42,7 +42,7 @@ ASR 6.2s: 后叫我阿琳,我最喜欢海边和猫。
 
 | 平静 | 思考 | 开心说话 | 共情 |
 |---|---|---|---|
-| ![](screenshot/taotao-clean-idle.jpg) | ![](screenshot/taotao-clean-thinking.jpg) | ![](screenshot/taotao-clean-happy.jpg) | ![](screenshot/taotao-clean-sad.jpg) |
+| ![](screenshot/taotao-home.jpg) | ![](screenshot/taotao-clean-thinking.jpg) | ![](screenshot/taotao-clean-happy.jpg) | ![](screenshot/taotao-clean-sad.jpg) |
 
 ---
 
@@ -152,6 +152,8 @@ tools/build_taotao.sh flash -p /dev/cu.usbmodem1101
 2. 轻触圆屏任意位置 → `LISTENING 5s`，对着设备说话。
 3. 屏幕依次出现 `THINKING` → `I FEEL YOU`（用户情绪）→ `SPEAKING`（桃桃情绪）。
 4. 说话中再点一下会立刻停止播放，重新开始听。
+5. **回主页面**：点左上角 `HOME`；在控制中心里也可以从底部上滑、或从左缘右滑返回。
+6. **控制中心**：从屏幕顶部下滑打开（本次修复了捕获层被手势层压住的问题）。
 
 ---
 

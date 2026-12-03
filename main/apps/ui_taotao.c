@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "lvgl.h"
 #include "sdgoods_board.h"
+#include "sdgoods_cc.h"
 #include "sdgoods_gesture.h"
 #include "sdgoods_tap.h"
 #include "taotao_face.h"
@@ -22,12 +23,24 @@ LV_FONT_DECLARE(si_yuan_black_icon_14);
 static const char *TAG = "taotao";
 static lv_obj_t *s_scr;
 static sdgoods_tap_ctx_t s_face_tap;
+static sdgoods_tap_ctx_t s_home_tap;
 
 static void on_face_tap(void *ud)
 {
     (void)ud;
     ESP_LOGI(TAG, "tap -> talk");
     taotao_service_talk();
+}
+
+static void on_home_tap(void *ud)
+{
+    (void)ud;
+    ESP_LOGI(TAG, "tap -> home");
+    taotao_service_interrupt();
+    sdgoods_cc_close();
+    if (s_scr) {
+        lv_scr_load(s_scr);
+    }
 }
 
 static void on_menu_exit(void)
@@ -84,9 +97,31 @@ void ui_taotao_start(void)
 
     /* 平台手势外壳：顶部下滑控制中心、暂停/退出、圆屏导航。 */
     sdgoods_app_shell_bind(s_scr);
+    /* 控制中心自己的顶部捕获层：app 外壳那条在部分屏序下会被手势层压住，
+     * 这里补一条置顶捕获层，确保顶部下滑一定能开控制中心。 */
+    sdgoods_cc_bind(s_scr);
     sdgoods_app_shell_set_exit_cb(on_menu_exit);
     sdgoods_app_shell_set_pause_cb(on_pause);
     sdgoods_app_shell_set_resume_cb(on_resume);
+
+    /* 左上角 HOME：任何状态下回到桃桃主界面（打断说话 / 关掉控制中心 / 回到平静脸）。 */
+    lv_obj_t *home = lv_obj_create(s_scr);
+    lv_obj_remove_style_all(home);
+    lv_obj_set_size(home, 68, 26);
+    lv_obj_align(home, LV_ALIGN_TOP_LEFT, 40, 58);
+    lv_obj_set_style_bg_color(home, lv_color_hex(0x061018), 0);
+    lv_obj_set_style_bg_opa(home, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(home, 1, 0);
+    lv_obj_set_style_border_color(home, lv_color_hex(0xA9E7FF), 0);
+    lv_obj_set_style_border_opa(home, LV_OPA_40, 0);
+    lv_obj_set_style_radius(home, LV_RADIUS_CIRCLE, 0);
+    lv_obj_clear_flag(home, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *home_label = lv_label_create(home);
+    lv_label_set_text(home_label, "HOME");
+    lv_obj_set_style_text_font(home_label, &si_yuan_black_icon_14, 0);
+    lv_obj_set_style_text_color(home_label, lv_color_hex(0xA9E7FF), 0);
+    lv_obj_center(home_label);
+    sdgoods_tap_bind(home, &s_home_tap, on_home_tap, NULL);
 
     /* 点按整张脸开始/重试一轮对话。 */
     sdgoods_app_on_tap(s_scr, &s_face_tap, on_face_tap, NULL);
