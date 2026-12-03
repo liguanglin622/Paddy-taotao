@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     whisper_compute_type: str = "int8"
     whisper_cpp_bin: str = "whisper-cli"
     whisper_cpp_model: str = "./models/ggml-base.bin"
+    whisper_server_url: str = "http://127.0.0.1:8081/inference"
 
     # --- LLM (any OpenAI-compatible /chat/completions endpoint) -------------
     # Local llama.cpp: http://127.0.0.1:8080/v1

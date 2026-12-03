@@ -30,6 +30,8 @@ class ASRService:
             return await asyncio.to_thread(self._local, audio, content_type)
         if provider == "whisper_cpp":
             return await asyncio.to_thread(self._whisper_cpp, audio, content_type, hint)
+        if provider == "whisper_server":
+            return await self._whisper_server(audio, content_type)
         raise ASRUnavailable(
             "ASR is disabled. Set ASR_PROVIDER=whisper_cpp, openai, or local."
         )
@@ -81,6 +83,20 @@ class ASRService:
         return text
 
 
+    async def _whisper_server(self, audio: bytes, content_type: str) -> str:
+        url = self.settings.whisper_server_url
+        files = {"file": ("utterance.wav", audio, content_type or "audio/wav")}
+        data = {"response_format": "json", "language": "zh"}
+        async with httpx.AsyncClient(timeout=60) as client:
+            r = await client.post(url, files=files, data=data)
+        if r.status_code >= 400:
+            raise RuntimeError(f"whisper-server HTTP {r.status_code}: {r.text[:300]}")
+        payload = r.json()
+        text = (payload.get("text") or "").strip()
+        if not text:
+            raise RuntimeError("ASR returned empty text")
+        return text
+
     def _whisper_cpp(self, audio: bytes, content_type: str, hint: str = "") -> str:
         binary = shutil.which(self.settings.whisper_cpp_bin)
         if not binary:
@@ -110,12 +126,9 @@ class ASRService:
                 )
             else:
                 out_path = in_path
-            # A short domain prompt fixes common homophones (升职/终止) without
-            # over-biasing names; the companion nickname is handled by the LLM.
-            prompt = "以下是普通话的句子。桃桃，老板，加班，升职，开心，难过，海边，猫。"
             proc = subprocess.run(
-                [binary, "-m", str(model), "-f", str(out_path), "-l", "zh",
-                 "--prompt", prompt, "-nt", "-np"],
+                [binary, "-m", str(model), "-f", str(out_path), "-l", "zh", "-t", "6",
+                 "-nt", "-np"],
                 capture_output=True, text=True, timeout=120, check=False,
             )
             if proc.returncode != 0:

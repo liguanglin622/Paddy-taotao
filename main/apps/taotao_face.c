@@ -245,13 +245,14 @@ static void update_status(taotao_phase_t phase, taotao_error_t err)
         return;
     }
     s_last_status = id;
-    const char *text = "TAP TO TALK";
+    const char *text = "SAY HELLO TAOTAO";
     switch (phase) {
     case TAOTAO_PHASE_CONNECTING: text = "CONNECTING"; break;
-    case TAOTAO_PHASE_RECORDING:  text = "LISTENING 5s"; break;
+    case TAOTAO_PHASE_RECORDING:  text = "LISTENING..."; break;
     case TAOTAO_PHASE_THINKING:   text = "THINKING"; break;
     case TAOTAO_PHASE_FEELING:    text = "I FEEL YOU"; break;
     case TAOTAO_PHASE_SPEAKING:   text = "SPEAKING"; break;
+    case TAOTAO_PHASE_WAKE:       text = "SAY HELLO TAOTAO"; break;
     case TAOTAO_PHASE_ERROR:
         text = err == TAOTAO_ERR_WIFI ? "WI-FI - OPEN MENU" :
                err == TAOTAO_ERR_HTTP ? "TAP TO RETRY" :
@@ -387,7 +388,8 @@ void taotao_face_tick(const taotao_snapshot_t *snapshot)
 
     /* listening ripples */
     for (int i = 0; i < 2; i++) {
-        if (snapshot->phase == TAOTAO_PHASE_RECORDING) {
+        if (snapshot->phase == TAOTAO_PHASE_RECORDING ||
+            snapshot->phase == TAOTAO_PHASE_WAKE) {
             lv_obj_clear_flag(s_pulse[i], LV_OBJ_FLAG_HIDDEN);
             int size = 286 + ((int)(t * 70.0f) + i * 36) % 70;
             lv_obj_set_size(s_pulse[i], size, size);

@@ -9,9 +9,10 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
 ./scripts/setup_whisper_cpp.sh
+./scripts/run_asr.sh        # 终端 1：常驻 whisper-server，127.0.0.1:8081
 ../tools/setup_brain.sh     # 首次：llama.cpp + Qwen2.5-7B
-../tools/run_brain.sh       # 终端 1
-./run.sh                    # 终端 2，0.0.0.0:8000
+../tools/run_brain.sh       # 终端 2：Qwen2.5-7B，127.0.0.1:8080
+./run.sh                    # 终端 3，0.0.0.0:8000
 ```
 
 健康检查：

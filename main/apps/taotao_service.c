@@ -1,11 +1,16 @@
 /*
  * 桃桃 · 情感交互固件
- * 对话状态机 / Wi-Fi / 录音上传 / TTS 播放 / 先安抚后回答
+ * 语音唤醒「你好，桃桃」→ 连续对话 → 说「结束」退出
+ *
+ * 设备每 5 秒录一段（BSP 固定长度），先做本地能量门限，静音段不上传；
+ * 有声音才送到后端 /api/v1/wake/check 做 ASR + 唤醒词/结束词判断。
+ * 唤醒后同一段识别文字直接走 /api/v1/text，不再重复上传音频。
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "taotao_service.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +22,6 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "sdgoods_app_sdk.h"
@@ -25,22 +29,32 @@
 #include "sdgoods_wifi.h"
 
 #define TAG "taotao_svc"
-#define MAX_JSON_BYTES    (16 * 1024)
-#define MAX_AUDIO_BYTES   (2 * 1024 * 1024)
-#define FEELING_HOLD_MS   800
+#define MAX_JSON_BYTES     (16 * 1024)
+#define MAX_AUDIO_BYTES    (2 * 1024 * 1024)
+#define FEELING_HOLD_MS    700
+#define SPEECH_RMS         500
+#define SPEECH_PEAK        6000
+#define HTTP_TIMEOUT_MS    120000
 
-static SemaphoreHandle_t s_wake;
+extern const uint8_t wake_ack_wav_start[] asm("_binary_wake_ack_wav_start");
+extern const uint8_t wake_ack_wav_end[]   asm("_binary_wake_ack_wav_end");
+extern const uint8_t goodbye_wav_start[]  asm("_binary_goodbye_wav_start");
+extern const uint8_t goodbye_wav_end[]    asm("_binary_goodbye_wav_end");
+
 static TaskHandle_t s_task;
-static volatile taotao_phase_t s_phase = TAOTAO_PHASE_IDLE;
-static volatile taotao_emotion_t s_emotion = TAOTAO_EMO_NEUTRAL;
+static volatile taotao_phase_t s_phase = TAOTAO_PHASE_WAKE;
+static volatile taotao_emotion_t s_emotion = TAOTAO_EMO_LISTENING;
 static volatile taotao_error_t s_error = TAOTAO_ERR_NONE;
 static volatile float s_mouth;
 static volatile uint8_t s_affection = 50;
 static volatile bool s_wifi_ok;
 static bool s_started;
 
-/* While the comfort sentence is playing, keep the "I feel you" face; switch
- * to her own reply expression exactly when the comfort clip ends. */
+static volatile bool s_paused = true;
+static volatile bool s_conversation;
+static volatile bool s_force_wake;
+
+/* 安抚段结束、切换到回答表情 */
 static volatile bool s_has_switch;
 static volatile uint32_t s_switch_at_ms;
 static volatile uint32_t s_speak_start_ms;
@@ -52,8 +66,15 @@ typedef struct {
     char audio_url[512];
     char reply[512];
     char comfort[256];
+    char asr_text[512];
     int comfort_ms;
 } chat_result_t;
+
+typedef struct {
+    char text[512];
+    bool wake;
+    bool end;
+} wake_result_t;
 
 static void set_phase(taotao_phase_t phase)
 {
@@ -70,9 +91,7 @@ static void set_error(taotao_error_t err, taotao_emotion_t emo)
 
 static taotao_emotion_t parse_emotion(const char *s)
 {
-    if (!s || !s[0]) {
-        return TAOTAO_EMO_NEUTRAL;
-    }
+    if (!s || !s[0]) return TAOTAO_EMO_NEUTRAL;
     if (strcmp(s, "happy") == 0) return TAOTAO_EMO_HAPPY;
     if (strcmp(s, "shy") == 0) return TAOTAO_EMO_SHY;
     if (strcmp(s, "angry") == 0) return TAOTAO_EMO_ANGRY;
@@ -116,9 +135,7 @@ static uint8_t *make_wav(const int16_t *pcm, size_t samples, size_t *out_len)
 {
     const size_t bytes = samples * sizeof(int16_t);
     uint8_t *wav = heap_caps_malloc(44 + bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!wav) {
-        return NULL;
-    }
+    if (!wav) return NULL;
     memcpy(wav, "RIFF", 4);
     put_le32(wav + 4, (uint32_t)(36 + bytes));
     memcpy(wav + 8, "WAVEfmt ", 8);
@@ -139,75 +156,68 @@ static uint8_t *make_wav(const int16_t *pcm, size_t samples, size_t *out_len)
 static bool backend_url(char *out, size_t out_len, const char *path)
 {
     const char *base = CONFIG_TAOTAOAI_BACKEND_URL;
-    if (!base || !base[0]) {
-        return false;
-    }
+    if (!base || !base[0]) return false;
     int n = snprintf(out, out_len, "%s%s", base, path);
     return n > 0 && (size_t)n < out_len;
 }
 
-static esp_err_t post_audio(const uint8_t *wav, size_t wav_len, chat_result_t *result)
+static void device_id(char *out, size_t cap)
+{
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    snprintf(out, cap, "SDG02-%02X%02X%02X", mac[3], mac[4], mac[5]);
+}
+
+/* 手动 open/write/fetch/read：esp_http_client_perform() 会把响应体读空丢弃。 */
+static bool http_request(const char *path, const char *content_type,
+                         const void *body, size_t body_len,
+                         char *resp, size_t resp_cap)
 {
     char url[320];
-    if (!backend_url(url, sizeof(url), "/api/v1/device/chat")) {
+    if (!backend_url(url, sizeof(url), path)) {
         ESP_LOGE(TAG, "backend URL is empty");
-        return ESP_ERR_INVALID_ARG;
+        return false;
     }
-
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
-        .timeout_ms = 120000,
+        .timeout_ms = HTTP_TIMEOUT_MS,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = 2048,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) {
-        return ESP_ERR_NO_MEM;
-    }
+    if (!client) return false;
 
-    char device_id[32];
-    uint8_t mac[6] = {0};
-    esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    snprintf(device_id, sizeof(device_id), "SDG02-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    char dev[32];
+    device_id(dev, sizeof(dev));
     char auth[96];
     snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_TAOTAOAI_DEVICE_TOKEN);
-
-    esp_http_client_set_header(client, "Content-Type", "audio/wav");
-    esp_http_client_set_header(client, "X-Device-Id", device_id);
+    esp_http_client_set_header(client, "Content-Type", content_type);
+    esp_http_client_set_header(client, "X-Device-Id", dev);
     esp_http_client_set_header(client, "Authorization", auth);
 
-    char *json = heap_caps_malloc(MAX_JSON_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!json) {
-        esp_http_client_cleanup(client);
-        return ESP_ERR_NO_MEM;
-    }
-
-    /* 手动 open/write/fetch/read：esp_http_client_perform() 会把响应体读空丢弃，
-     * 之后再 read_response() 只能拿到 0 字节。 */
-    esp_err_t err = esp_http_client_open(client, (int)wav_len);
-    int n = 0;
+    esp_err_t err = esp_http_client_open(client, (int)body_len);
     int status = 0;
-    if (err == ESP_OK) {
-        int sent = 0;
-        while (sent < (int)wav_len) {
-            int w = esp_http_client_write(client, (const char *)wav + sent, (int)wav_len - sent);
+    int n = 0;
+    if (err == ESP_OK && body_len > 0) {
+        const uint8_t *p = (const uint8_t *)body;
+        size_t sent = 0;
+        while (sent < body_len) {
+            int w = esp_http_client_write(client, (const char *)p + sent, (int)(body_len - sent));
             if (w <= 0) {
                 err = ESP_FAIL;
                 break;
             }
-            sent += w;
+            sent += (size_t)w;
         }
     }
     if (err == ESP_OK) {
         esp_http_client_fetch_headers(client);
         status = esp_http_client_get_status_code(client);
         if (status == 200) {
-            while (n < MAX_JSON_BYTES - 1) {
-                int r = esp_http_client_read(client, json + n, MAX_JSON_BYTES - 1 - n);
-                if (r <= 0) {
-                    break;
-                }
+            while (n < (int)resp_cap - 1) {
+                int r = esp_http_client_read(client, resp + n, (int)resp_cap - 1 - n);
+                if (r <= 0) break;
                 n += r;
             }
         }
@@ -216,52 +226,88 @@ static esp_err_t post_audio(const uint8_t *wav, size_t wav_len, chat_result_t *r
     esp_http_client_cleanup(client);
 
     if (err != ESP_OK || status != 200 || n <= 0) {
-        ESP_LOGE(TAG, "chat failed: err=%s status=%d bytes=%d", esp_err_to_name(err), status, n);
-        heap_caps_free(json);
-        return err != ESP_OK ? err : ESP_FAIL;
+        ESP_LOGE(TAG, "HTTP %s failed: err=%s status=%d bytes=%d",
+                 path, esp_err_to_name(err), status, n);
+        return false;
     }
-    json[n] = '\0';
+    resp[n] = '\0';
+    return true;
+}
 
+static bool parse_chat_json(const char *json, chat_result_t *out)
+{
     cJSON *root = cJSON_Parse(json);
-    heap_caps_free(json);
-    if (!root) {
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-
-    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "reply");
-    if (cJSON_IsString(item)) {
-        snprintf(result->reply, sizeof(result->reply), "%s", item->valuestring);
-    }
+    if (!root) return false;
+    const cJSON *item;
+    item = cJSON_GetObjectItemCaseSensitive(root, "reply");
+    if (cJSON_IsString(item)) snprintf(out->reply, sizeof(out->reply), "%s", item->valuestring);
     item = cJSON_GetObjectItemCaseSensitive(root, "comfort");
-    if (cJSON_IsString(item)) {
-        snprintf(result->comfort, sizeof(result->comfort), "%s", item->valuestring);
-    }
+    if (cJSON_IsString(item)) snprintf(out->comfort, sizeof(out->comfort), "%s", item->valuestring);
+    item = cJSON_GetObjectItemCaseSensitive(root, "asr_text");
+    if (cJSON_IsString(item)) snprintf(out->asr_text, sizeof(out->asr_text), "%s", item->valuestring);
     item = cJSON_GetObjectItemCaseSensitive(root, "user_emotion");
-    if (cJSON_IsString(item)) {
-        snprintf(result->user_emotion, sizeof(result->user_emotion), "%s", item->valuestring);
-    }
+    if (cJSON_IsString(item)) snprintf(out->user_emotion, sizeof(out->user_emotion), "%s", item->valuestring);
     item = cJSON_GetObjectItemCaseSensitive(root, "assistant_emotion");
-    if (cJSON_IsString(item)) {
-        snprintf(result->assistant_emotion, sizeof(result->assistant_emotion), "%s", item->valuestring);
-    }
+    if (cJSON_IsString(item)) snprintf(out->assistant_emotion, sizeof(out->assistant_emotion), "%s", item->valuestring);
     item = cJSON_GetObjectItemCaseSensitive(root, "audio_url");
-    if (cJSON_IsString(item)) {
-        snprintf(result->audio_url, sizeof(result->audio_url), "%s", item->valuestring);
-    }
+    if (cJSON_IsString(item)) snprintf(out->audio_url, sizeof(out->audio_url), "%s", item->valuestring);
     item = cJSON_GetObjectItemCaseSensitive(root, "comfort_ms");
-    if (cJSON_IsNumber(item)) {
-        result->comfort_ms = item->valueint;
-    }
+    if (cJSON_IsNumber(item)) out->comfort_ms = item->valueint;
     item = cJSON_GetObjectItemCaseSensitive(root, "affection");
     if (cJSON_IsNumber(item)) {
-        int value = item->valueint;
-        if (value < 0) value = 0;
-        if (value > 100) value = 100;
-        s_affection = (uint8_t)value;
+        int v = item->valueint;
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        s_affection = (uint8_t)v;
     }
     cJSON_Delete(root);
+    return out->audio_url[0] != '\0';
+}
 
-    return result->audio_url[0] ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+static bool post_text(const char *text, chat_result_t *out)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return false;
+    char dev[32];
+    device_id(dev, sizeof(dev));
+    cJSON_AddStringToObject(root, "text", text);
+    cJSON_AddStringToObject(root, "device_id", dev);
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) return false;
+
+    char *resp = heap_caps_malloc(MAX_JSON_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool ok = false;
+    if (resp) {
+        ok = http_request("/api/v1/text", "application/json", body, strlen(body), resp, MAX_JSON_BYTES);
+        if (ok) ok = parse_chat_json(resp, out);
+        heap_caps_free(resp);
+    }
+    cJSON_free(body);
+    return ok;
+}
+
+static bool post_wake(const uint8_t *wav, size_t wav_len, wake_result_t *out)
+{
+    char *resp = heap_caps_malloc(MAX_JSON_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) return false;
+    bool ok = http_request("/api/v1/wake/check", "audio/wav", wav, wav_len, resp, MAX_JSON_BYTES);
+    if (ok) {
+        cJSON *root = cJSON_Parse(resp);
+        if (root) {
+            const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "text");
+            if (cJSON_IsString(item)) snprintf(out->text, sizeof(out->text), "%s", item->valuestring);
+            item = cJSON_GetObjectItemCaseSensitive(root, "wake");
+            out->wake = cJSON_IsTrue(item);
+            item = cJSON_GetObjectItemCaseSensitive(root, "end");
+            out->end = cJSON_IsTrue(item);
+            cJSON_Delete(root);
+        } else {
+            ok = false;
+        }
+    }
+    heap_caps_free(resp);
+    return ok;
 }
 
 static esp_err_t download_audio(const char *audio_url, uint8_t **out, size_t *out_len)
@@ -272,7 +318,6 @@ static esp_err_t download_audio(const char *audio_url, uint8_t **out, size_t *ou
     } else if (!backend_url(url, sizeof(url), audio_url)) {
         return ESP_ERR_INVALID_ARG;
     }
-
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_GET,
@@ -281,9 +326,7 @@ static esp_err_t download_audio(const char *audio_url, uint8_t **out, size_t *ou
         .buffer_size = 2048,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) {
-        return ESP_ERR_NO_MEM;
-    }
+    if (!client) return ESP_ERR_NO_MEM;
     if (esp_http_client_open(client, 0) != ESP_OK) {
         esp_http_client_cleanup(client);
         return ESP_FAIL;
@@ -291,8 +334,6 @@ static esp_err_t download_audio(const char *audio_url, uint8_t **out, size_t *ou
     const int64_t announced = esp_http_client_fetch_headers(client);
     if (esp_http_client_get_status_code(client) != 200 || announced <= 0 ||
         announced > MAX_AUDIO_BYTES) {
-        ESP_LOGE(TAG, "audio GET status=%d len=%lld",
-                 esp_http_client_get_status_code(client), (long long)announced);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return ESP_ERR_INVALID_SIZE;
@@ -306,9 +347,7 @@ static esp_err_t download_audio(const char *audio_url, uint8_t **out, size_t *ou
     size_t off = 0;
     while (off < (size_t)announced) {
         int r = esp_http_client_read(client, (char *)buf + off, (int)((size_t)announced - off));
-        if (r <= 0) {
-            break;
-        }
+        if (r <= 0) break;
         off += (size_t)r;
     }
     esp_http_client_close(client);
@@ -337,118 +376,184 @@ static bool connect_wifi(void)
         have = ssid[0] != '\0';
     }
     if (!have) {
-        ESP_LOGW(TAG, "no Wi-Fi: use the control center network page or menuconfig");
         s_wifi_ok = false;
         return false;
     }
-    ESP_LOGI(TAG, "connecting Wi-Fi '%s'", ssid);
     esp_err_t err = sdgoods_wifi_connect(ssid, pass);
     s_wifi_ok = (err == ESP_OK);
     return s_wifi_ok;
 }
 
-static void run_turn(void)
+static bool pcm_has_speech(const int16_t *pcm, size_t samples)
 {
-    set_phase(TAOTAO_PHASE_CONNECTING);
-    s_error = TAOTAO_ERR_NONE;
-    s_emotion = TAOTAO_EMO_LISTENING;
-    s_mouth = 0.0f;
-    s_has_switch = false;
-
-    if (!connect_wifi()) {
-        set_error(TAOTAO_ERR_WIFI, TAOTAO_EMO_SAD);
-        return;
+    if (!pcm || samples < 1600) return false;
+    int64_t sum = 0;
+    int peak = 0;
+    size_t count = 0;
+    for (size_t i = 0; i < samples; i += 8) {
+        int32_t v = pcm[i];
+        sum += (int64_t)v * v;
+        int a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
+        count++;
     }
-    set_phase(TAOTAO_PHASE_RECORDING);
-    s_emotion = TAOTAO_EMO_LISTENING;
+    int rms = (int)sqrtf((float)((double)sum / (double)count));
+    ESP_LOGI(TAG, "chunk rms=%d peak=%d", rms, peak);
+    return rms >= SPEECH_RMS || peak >= SPEECH_PEAK;
+}
+
+static bool record_chunk(uint8_t **wav, size_t *wav_len,
+                         const int16_t **pcm_out, size_t *samples_out)
+{
     esp_err_t err = sdgoods_audio_record();
-    if (err != ESP_OK) {
-        set_error(TAOTAO_ERR_AUDIO, TAOTAO_EMO_SAD);
-        return;
-    }
+    if (err != ESP_OK) return false;
+    const int16_t *pcm = sdgoods_audio_record_data(samples_out);
+    if (!pcm || *samples_out == 0) return false;
+    *pcm_out = pcm;
+    *wav = make_wav(pcm, *samples_out, wav_len);
+    return *wav != NULL;
+}
 
-    size_t samples = 0;
-    const int16_t *pcm = sdgoods_audio_record_data(&samples);
-    if (!pcm || samples == 0) {
-        set_error(TAOTAO_ERR_AUDIO, TAOTAO_EMO_SAD);
-        return;
-    }
-    size_t wav_len = 0;
-    uint8_t *wav = make_wav(pcm, samples, &wav_len);
-    if (!wav) {
-        set_error(TAOTAO_ERR_AUDIO, TAOTAO_EMO_SAD);
-        return;
-    }
+static void play_asset(const uint8_t *start, const uint8_t *end)
+{
+    sdgoods_audio_play_wav(start, (size_t)(end - start), NULL, NULL);
+}
 
-    set_phase(TAOTAO_PHASE_THINKING);
-    s_emotion = TAOTAO_EMO_THINKING;
+static bool play_reply(chat_result_t *r)
+{
+    const taotao_emotion_t user_emo = parse_emotion(r->user_emotion);
+    const taotao_emotion_t assist_emo = parse_emotion(r->assistant_emotion);
 
-    chat_result_t result = {0};
-    err = post_audio(wav, wav_len, &result);
-    heap_caps_free(wav);
-    if (err != ESP_OK) {
-        set_error(TAOTAO_ERR_HTTP, TAOTAO_EMO_SAD);
-        return;
-    }
-    ESP_LOGI(TAG, "emotion user=%s assistant=%s comfort=%dms reply='%s'",
-             result.user_emotion, result.assistant_emotion, result.comfort_ms, result.reply);
-
-    /* 先让她演出“我听懂了”的脸，再进入回答。 */
-    taotao_emotion_t user_emo = parse_emotion(result.user_emotion);
-    taotao_emotion_t assist_emo = parse_emotion(result.assistant_emotion);
     s_emotion = user_emo;
     s_phase = TAOTAO_PHASE_FEELING;
     vTaskDelay(pdMS_TO_TICKS(FEELING_HOLD_MS));
 
     uint8_t *audio = NULL;
     size_t audio_len = 0;
-    err = download_audio(result.audio_url, &audio, &audio_len);
-    if (err != ESP_OK) {
+    if (download_audio(r->audio_url, &audio, &audio_len) != ESP_OK) {
         set_error(TAOTAO_ERR_HTTP, TAOTAO_EMO_SAD);
-        return;
+        return false;
     }
 
-    s_emotion = result.comfort_ms > 250 ? user_emo : assist_emo;
+    s_emotion = r->comfort_ms > 250 ? user_emo : assist_emo;
     s_switch_emotion = assist_emo;
-    s_has_switch = result.comfort_ms > 250;
-    s_switch_at_ms = (uint32_t)result.comfort_ms;
+    s_has_switch = r->comfort_ms > 250;
+    s_switch_at_ms = (uint32_t)r->comfort_ms;
     s_speak_start_ms = xTaskGetTickCount();
     s_phase = TAOTAO_PHASE_SPEAKING;
 
-    esp_err_t play_err = sdgoods_audio_play_wav(audio, audio_len, audio_level_cb, NULL);
+    esp_err_t err = sdgoods_audio_play_wav(audio, audio_len, audio_level_cb, NULL);
     heap_caps_free(audio);
     s_mouth = 0.0f;
     s_has_switch = false;
-
-    if (play_err != ESP_OK) {
+    if (err != ESP_OK) {
         set_error(TAOTAO_ERR_AUDIO, TAOTAO_EMO_SAD);
-        return;
+        return false;
     }
-    s_emotion = TAOTAO_EMO_NEUTRAL;
-    s_phase = TAOTAO_PHASE_IDLE;
+    return true;
 }
 
 static void taotao_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        if (xSemaphoreTake(s_wake, portMAX_DELAY) == pdTRUE) {
-            run_turn();
+        if (s_paused) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
         }
+        if (!connect_wifi()) {
+            set_error(TAOTAO_ERR_WIFI, TAOTAO_EMO_SAD);
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            continue;
+        }
+
+        if (!s_conversation) {
+            s_phase = TAOTAO_PHASE_WAKE;
+            s_emotion = TAOTAO_EMO_LISTENING;
+        } else {
+            s_phase = TAOTAO_PHASE_RECORDING;
+            s_emotion = TAOTAO_EMO_LISTENING;
+        }
+
+        uint8_t *wav = NULL;
+        size_t wav_len = 0;
+        const int16_t *pcm = NULL;
+        size_t samples = 0;
+        if (!record_chunk(&wav, &wav_len, &pcm, &samples)) {
+            set_error(TAOTAO_ERR_AUDIO, TAOTAO_EMO_SAD);
+            vTaskDelay(pdMS_TO_TICKS(800));
+            continue;
+        }
+        if (!pcm_has_speech(pcm, samples)) {
+            heap_caps_free(wav);
+            continue;
+        }
+
+        s_phase = TAOTAO_PHASE_THINKING;
+        s_emotion = TAOTAO_EMO_THINKING;
+        wake_result_t wr = {0};
+        const bool ok = post_wake(wav, wav_len, &wr);
+        heap_caps_free(wav);
+        if (!ok) {
+            set_error(TAOTAO_ERR_HTTP, TAOTAO_EMO_SAD);
+            s_conversation = false;
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+
+        ESP_LOGI(TAG, "wake result text='%s' wake=%d end=%d conv=%d force=%d",
+                 wr.text, wr.wake, wr.end, s_conversation, s_force_wake);
+        if (!s_conversation) {
+            if (wr.wake || s_force_wake) {
+                s_force_wake = false;
+                s_conversation = true;
+                ESP_LOGI(TAG, "WAKE: %s", wr.text);
+                s_emotion = TAOTAO_EMO_HAPPY;
+                s_phase = TAOTAO_PHASE_SPEAKING;
+                play_asset(wake_ack_wav_start, wake_ack_wav_end);
+                s_phase = TAOTAO_PHASE_RECORDING;
+                s_emotion = TAOTAO_EMO_LISTENING;
+                vTaskDelay(pdMS_TO_TICKS(1500));
+            }
+            continue;
+        }
+
+        if (wr.end) {
+            ESP_LOGI(TAG, "END: %s", wr.text);
+            s_emotion = TAOTAO_EMO_SAD;
+            s_phase = TAOTAO_PHASE_SPEAKING;
+            play_asset(goodbye_wav_start, goodbye_wav_end);
+            s_conversation = false;
+            s_emotion = TAOTAO_EMO_NEUTRAL;
+            s_phase = TAOTAO_PHASE_WAKE;
+            vTaskDelay(pdMS_TO_TICKS(600));
+            continue;
+        }
+
+        if (!wr.text[0]) continue;
+        chat_result_t cr = {0};
+        if (!post_text(wr.text, &cr)) {
+            set_error(TAOTAO_ERR_HTTP, TAOTAO_EMO_SAD);
+            s_conversation = false;
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+        ESP_LOGI(TAG, "CHAT text='%s' user=%s assistant=%s reply='%s'",
+                 wr.text, cr.user_emotion, cr.assistant_emotion, cr.reply);
+        if (!play_reply(&cr)) {
+            s_conversation = false;
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            continue;
+        }
+        vTaskDelay(pdMS_TO_TICKS(600));
     }
 }
 
 void taotao_service_start(void)
 {
-    if (s_started) {
-        return;
-    }
-    s_wake = xSemaphoreCreateBinary();
-    if (!s_wake) {
-        ESP_LOGE(TAG, "semaphore alloc failed");
-        return;
-    }
-    if (xTaskCreate(taotao_task, "taotao_chat", 10240, NULL, 5, &s_task) != pdPASS) {
+    if (s_started) return;
+    s_paused = false;
+    if (xTaskCreate(taotao_task, "taotao_chat", 12288, NULL, 5, &s_task) != pdPASS) {
         ESP_LOGE(TAG, "task alloc failed");
         return;
     }
@@ -457,38 +562,37 @@ void taotao_service_start(void)
 
 void taotao_service_talk(void)
 {
-    if (!s_started) {
-        return;
-    }
-    if (s_phase != TAOTAO_PHASE_IDLE && s_phase != TAOTAO_PHASE_ERROR) {
-        if (s_phase == TAOTAO_PHASE_SPEAKING) {
-            sdgoods_audio_abort();
-            s_mouth = 0.0f;
-            s_has_switch = false;
-            s_phase = TAOTAO_PHASE_IDLE;
-        } else {
-            return;
-        }
-    }
-    s_error = TAOTAO_ERR_NONE;
-    s_phase = TAOTAO_PHASE_CONNECTING;
-    xSemaphoreGive(s_wake);
+    if (!s_started) return;
+    s_force_wake = true;
+    s_paused = false;
 }
 
 void taotao_service_interrupt(void)
 {
     sdgoods_audio_abort();
+    s_paused = true;
+    s_conversation = false;
+    s_force_wake = false;
     s_mouth = 0.0f;
     s_has_switch = false;
     s_emotion = TAOTAO_EMO_NEUTRAL;
-    s_phase = TAOTAO_PHASE_IDLE;
+    s_phase = TAOTAO_PHASE_WAKE;
+}
+
+void taotao_service_resume(void)
+{
+    if (!s_started) return;
+    s_paused = false;
+    s_conversation = false;
+    s_force_wake = false;
+    s_error = TAOTAO_ERR_NONE;
+    s_phase = TAOTAO_PHASE_WAKE;
+    s_emotion = TAOTAO_EMO_LISTENING;
 }
 
 void taotao_service_snapshot(taotao_snapshot_t *out)
 {
-    if (!out) {
-        return;
-    }
+    if (!out) return;
     out->phase = s_phase;
     out->emotion = s_emotion;
     out->error = s_error;

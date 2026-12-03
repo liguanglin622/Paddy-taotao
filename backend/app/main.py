@@ -18,7 +18,8 @@ from .asr import ASRService, ASRUnavailable
 from .config import settings
 from .memory import MemoryStore
 from .orchestrator import CompanionOrchestrator
-from .schemas import HealthResponse
+from .wake import is_end, is_wake, sanitize
+from .schemas import HealthResponse, WakeCheckResponse
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("taotao")
@@ -91,6 +92,31 @@ async def health():
         tts_voice=orchestrator.tts.voice_label,
         ffmpeg_available=bool(shutil.which("ffmpeg") or shutil.which("afconvert")),
     )
+
+
+@app.post("/api/v1/wake/check", response_model=WakeCheckResponse)
+async def wake_check(request: Request, _: None = Depends(require_device_token)):
+    """ASR-only endpoint for the always-on wake loop.
+
+    The device records 5 s chunks and posts each one here.  No LLM / TTS is
+    paid until the wake word is heard.
+    """
+    content_type = request.headers.get("content-type", "audio/wav").lower()
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=422, detail="empty request body")
+    started = time.monotonic()
+    try:
+        profile = await asyncio.to_thread(memory.profile, request.headers.get("x-device-id", "SDG02-DEV"))
+        text = await asr.transcribe(body, content_type, profile.nickname)
+    except ASRUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("wake ASR failed: %s", exc)
+        return WakeCheckResponse(text="", wake=False, end=False)
+    text = sanitize(text)
+    logger.info("WAKE ASR %.1fs: %s", time.monotonic() - started, text[:80])
+    return WakeCheckResponse(text=text, wake=is_wake(text), end=is_end(text))
 
 
 @app.post("/api/v1/text")

@@ -36,6 +36,8 @@ idf_component_register(
         "../assets/faces/angry.png"
         "../assets/faces/sad.png"
         "../assets/faces/surprised.png"
+        "../assets/audio/wake_ack.wav"
+        "../assets/audio/goodbye.wav"
 
     INCLUDE_DIRS
         "apps"                  # 让 #include "ui_xxx.h" 直接可用

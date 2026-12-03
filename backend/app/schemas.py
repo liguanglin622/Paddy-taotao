@@ -28,3 +28,9 @@ class HealthResponse(BaseModel):
     tts_provider: str
     tts_voice: str = ""
     ffmpeg_available: bool
+
+
+class WakeCheckResponse(BaseModel):
+    text: str = ""
+    wake: bool = False
+    end: bool = False
