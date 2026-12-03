@@ -160,7 +160,6 @@ body{margin:0;min-height:100vh;background:radial-gradient(900px 600px at 50% -10
 .badge{width:390px;height:390px;border-radius:50%;position:relative;flex:0 0 auto;
  background:#07131b;box-shadow:0 0 0 2px #2b6076,0 30px 80px rgba(0,0,0,.55),inset 0 0 60px rgba(120,220,255,.08)}
 .badge img.face{position:absolute;inset:10px;width:370px;height:370px;border-radius:50%}
-.badge img.kao{position:absolute;left:55px;bottom:46px;width:280px}
 .badge .status{position:absolute;left:0;right:0;bottom:16px;text-align:center;font-size:11px;letter-spacing:.2em;color:#cdefff}
 .side{flex:1;min-width:320px}
 h1{font-size:42px;margin:0 0 8px;letter-spacing:.06em}
@@ -176,7 +175,6 @@ button:disabled{opacity:.5;cursor:wait}
 <div class="app">
   <div class="badge">
     <img class="face" id="face" src="/assets/faces/neutral.png">
-    <img class="kao" id="kao" src="/assets/kaomoji/neutral.png">
     <div class="status" id="status">TAP TO TALK</div>
   </div>
   <div class="side">
@@ -193,12 +191,11 @@ button:disabled{opacity:.5;cursor:wait}
 <script>
 const EMO = ['neutral','listening','thinking','happy','shy','angry','sad','surprised','excited','playful'];
 const FACE = e => `/assets/faces/${e}.png`;
-const KAO  = e => `/assets/kaomoji/${e}.png`;
-const face=document.getElementById('face'), kao=document.getElementById('kao');
+const face=document.getElementById('face');
 const status=document.getElementById('status'), chat=document.getElementById('chat');
 const meta=document.getElementById('meta'), input=document.getElementById('text'), send=document.getElementById('send');
 let audio=null;
-function show(e){ if(!EMO.includes(e)) e='neutral'; face.src=FACE(e); kao.src=KAO(e); }
+function show(e){ if(!EMO.includes(e)) e='neutral'; face.src=FACE(e); }
 function add(who,text){const p=document.createElement('p');p.className='msg';p.innerHTML=`<b>${who}：</b>${text.replace(/</g,'&lt;')}`;chat.appendChild(p);chat.scrollTop=chat.scrollHeight;}
 async function talk(){
   const text=input.value.trim(); if(!text) return;

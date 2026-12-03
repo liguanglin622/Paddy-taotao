@@ -36,16 +36,6 @@ idf_component_register(
         "../assets/faces/angry.png"
         "../assets/faces/sad.png"
         "../assets/faces/surprised.png"
-        "../assets/kaomoji/kao_neutral.png"
-        "../assets/kaomoji/kao_happy.png"
-        "../assets/kaomoji/kao_shy.png"
-        "../assets/kaomoji/kao_thinking.png"
-        "../assets/kaomoji/kao_listening.png"
-        "../assets/kaomoji/kao_excited.png"
-        "../assets/kaomoji/kao_playful.png"
-        "../assets/kaomoji/kao_angry.png"
-        "../assets/kaomoji/kao_sad.png"
-        "../assets/kaomoji/kao_surprised.png"
 
     INCLUDE_DIRS
         "apps"                  # 让 #include "ui_xxx.h" 直接可用

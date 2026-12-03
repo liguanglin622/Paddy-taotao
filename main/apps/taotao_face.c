@@ -24,7 +24,6 @@
 #define TAG "taotao_face"
 #define APP_ID "TAOTAOAI"
 #define FACE_N 10
-#define KAO_N 10
 
 LV_FONT_DECLARE(si_yuan_black_icon_14);
 
@@ -41,20 +40,6 @@ FACE(playful)
 FACE(angry)
 FACE(sad)
 FACE(surprised)
-
-#define KAO(name) \
-    extern const uint8_t kao_##name##_png_start[] asm("_binary_kao_" #name "_png_start"); \
-    extern const uint8_t kao_##name##_png_end[]   asm("_binary_kao_" #name "_png_end");
-KAO(neutral)
-KAO(happy)
-KAO(shy)
-KAO(thinking)
-KAO(listening)
-KAO(excited)
-KAO(playful)
-KAO(angry)
-KAO(sad)
-KAO(surprised)
 
 typedef struct {
     const char *name;
@@ -75,23 +60,9 @@ static const asset_t s_face_assets[FACE_N] = {
     {"surprised", surprised_png_start, surprised_png_end},
 };
 
-static const asset_t s_kao_assets[KAO_N] = {
-    {"kao_neutral",   kao_neutral_png_start,   kao_neutral_png_end},
-    {"kao_happy",     kao_happy_png_start,     kao_happy_png_end},
-    {"kao_shy",       kao_shy_png_start,       kao_shy_png_end},
-    {"kao_thinking",  kao_thinking_png_start,  kao_thinking_png_end},
-    {"kao_listening", kao_listening_png_start, kao_listening_png_end},
-    {"kao_excited",   kao_excited_png_start,   kao_excited_png_end},
-    {"kao_playful",   kao_playful_png_start,   kao_playful_png_end},
-    {"kao_angry",     kao_angry_png_start,     kao_angry_png_end},
-    {"kao_sad",       kao_sad_png_start,       kao_sad_png_end},
-    {"kao_surprised", kao_surprised_png_start, kao_surprised_png_end},
-};
-
 static lv_obj_t *s_stage;
 static lv_obj_t *s_face_base;
 static lv_obj_t *s_face_front;
-static lv_obj_t *s_kao;
 static lv_obj_t *s_ring;
 static lv_obj_t *s_ring2;
 static lv_obj_t *s_status;
@@ -103,7 +74,6 @@ static bool s_assets_ok;
 static taotao_emotion_t s_current = TAOTAO_EMO_NEUTRAL;
 static taotao_emotion_t s_target = TAOTAO_EMO_NEUTRAL;
 static char s_front_path[128];
-static char s_kao_path[128];
 static uint32_t s_spawn_ms;
 static int s_last_status = -1;
 
@@ -127,11 +97,6 @@ static const char *emotion_file(taotao_emotion_t emo)
 static void face_path(taotao_emotion_t emo, char *out, size_t cap)
 {
     snprintf(out, cap, "A:/appdata/%s/faces/%s.png", APP_ID, emotion_file(emo));
-}
-
-static void kao_path(taotao_emotion_t emo, char *out, size_t cap)
-{
-    snprintf(out, cap, "A:/appdata/%s/kaomoji/kao_%s.png", APP_ID, emotion_file(emo));
 }
 
 static bool write_asset(const char *dir, const asset_t *asset)
@@ -166,15 +131,9 @@ esp_err_t taotao_face_prepare(void)
         return err;
     }
     char face_dir[112];
-    char kao_dir[112];
     snprintf(face_dir, sizeof(face_dir), "%s/faces", app_dir);
-    snprintf(kao_dir, sizeof(kao_dir), "%s/kaomoji", app_dir);
     if (mkdir(face_dir, 0777) != 0 && errno != EEXIST) {
         ESP_LOGE(TAG, "mkdir %s failed: errno=%d", face_dir, errno);
-        return ESP_FAIL;
-    }
-    if (mkdir(kao_dir, 0777) != 0 && errno != EEXIST) {
-        ESP_LOGE(TAG, "mkdir %s failed: errno=%d", kao_dir, errno);
         return ESP_FAIL;
     }
     for (size_t i = 0; i < FACE_N; i++) {
@@ -182,13 +141,8 @@ esp_err_t taotao_face_prepare(void)
             return ESP_FAIL;
         }
     }
-    for (size_t i = 0; i < KAO_N; i++) {
-        if (!write_asset(kao_dir, &s_kao_assets[i])) {
-            return ESP_FAIL;
-        }
-    }
     s_assets_ok = true;
-    ESP_LOGI(TAG, "installed %d faces + %d kaomoji in %s", FACE_N, KAO_N, app_dir);
+    ESP_LOGI(TAG, "installed %d face cards in %s", FACE_N, app_dir);
     return ESP_OK;
 }
 
@@ -256,11 +210,6 @@ static void show_emotion(taotao_emotion_t emo)
     if (!s_assets_ok) {
         return;
     }
-    kao_path(emo, s_kao_path, sizeof(s_kao_path));
-    if (s_kao) {
-        lv_img_set_src(s_kao, s_kao_path);
-    }
-
     lv_anim_del(s_face_front, NULL);
     face_path(emo, s_front_path, sizeof(s_front_path));
     lv_img_set_src(s_face_front, s_front_path);
@@ -337,11 +286,6 @@ void taotao_face_create(lv_obj_t *parent)
         char path[128];
         face_path(TAOTAO_EMO_NEUTRAL, path, sizeof(path));
         lv_img_set_src(s_face_base, path);
-        kao_path(TAOTAO_EMO_NEUTRAL, path, sizeof(path));
-        s_kao = lv_img_create(parent);
-        lv_obj_clear_flag(s_kao, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        lv_img_set_src(s_kao, path);
-        lv_obj_align(s_kao, LV_ALIGN_BOTTOM_MID, 0, -12);
     }
 
     s_ring2 = make_blob(parent, 348, lv_color_white(), LV_OPA_TRANSP);
@@ -440,11 +384,6 @@ void taotao_face_tick(const taotao_snapshot_t *snapshot)
     int alpha = (int)(150 + 80 * sinf(t * ring_speed));
     if (alpha < 45) alpha = 45;
     lv_obj_set_style_border_opa(s_ring, (lv_opa_t)alpha, 0);
-
-    /* kaomoji sticker floats a little, like a speech bubble */
-    if (s_kao) {
-        lv_obj_align(s_kao, LV_ALIGN_BOTTOM_MID, 0, -12 + (int)(sinf(t * 1.5f) * 2.0f));
-    }
 
     /* listening ripples */
     for (int i = 0; i < 2; i++) {
