@@ -1,0 +1,82 @@
+{
+  "neutral": {
+    "tile": [
+      1,
+      1
+    ],
+    "kaomoji": "(・ω・)",
+    "ring": "#A9E7FF"
+  },
+  "listening": {
+    "tile": [
+      0,
+      0
+    ],
+    "kaomoji": "(´・ω・`)",
+    "ring": "#77F2DF"
+  },
+  "thinking": {
+    "tile": [
+      1,
+      0
+    ],
+    "kaomoji": "(￣～￣)",
+    "ring": "#C6A7FF"
+  },
+  "surprised": {
+    "tile": [
+      1,
+      0
+    ],
+    "kaomoji": "(⊙o⊙)",
+    "ring": "#FFB657"
+  },
+  "happy": {
+    "tile": [
+      0,
+      1
+    ],
+    "kaomoji": "(≧▽≦)",
+    "ring": "#FFD86A"
+  },
+  "shy": {
+    "tile": [
+      0,
+      2
+    ],
+    "kaomoji": "(〃▽〃)",
+    "ring": "#FF9DBB"
+  },
+  "excited": {
+    "tile": [
+      1,
+      2
+    ],
+    "kaomoji": "(✧▽✧)",
+    "ring": "#FFB657"
+  },
+  "playful": {
+    "tile": [
+      2,
+      2
+    ],
+    "kaomoji": "(¬‿¬)",
+    "ring": "#FFA8C7"
+  },
+  "angry": {
+    "tile": [
+      2,
+      0
+    ],
+    "kaomoji": "(╬ Ò﹏Ó)",
+    "ring": "#FF5D62"
+  },
+  "sad": {
+    "tile": [
+      2,
+      0
+    ],
+    "kaomoji": "(｡•́︿•̀｡)",
+    "ring": "#82C8FF"
+  }
+}
